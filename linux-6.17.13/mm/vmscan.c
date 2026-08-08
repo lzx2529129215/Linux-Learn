@@ -6979,17 +6979,16 @@ clear_reclaim_active(pg_data_t *pgdat, int highest_zoneidx)
 }
 
 /*
- * For kswapd, balance_pgdat() will reclaim pages across a node from zones
- * that are eligible for use by the caller until at least one zone is
- * balanced.
+ * lzx-note
  *
- * Returns the order kswapd finished reclaiming at.
+ * kswapd 在一个 NUMA node 内执行后台页面回收。它从本次请求允许使用的
+ * zone 中回收页面，直到至少一个可用 zone 恢复到目标水位线。
  *
- * kswapd scans the zones in the highmem->normal->dma direction.  It skips
- * zones which have free_pages > high_wmark_pages(zone), but once a zone is
- * found to have free_pages <= high_wmark_pages(zone), any page in that zone
- * or lower is eligible for reclaim until at least one usable zone is
- * balanced.
+ * 返回 kswapd 实际停止回收时的 order。
+ *
+ * 扫描方向为 highmem → normal → dma。空闲页高于 high 水位线的 zone 会被
+ * 跳过；一旦发现某个 zone 低于或等于 high 水位线，该 zone 及更低 zone 的
+ * 页面都可能成为回收对象，直至一个可用 zone 恢复平衡。
  */
 static int balance_pgdat(pg_data_t *pgdat, int order, int highest_zoneidx)
 {
@@ -7007,16 +7006,20 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int highest_zoneidx)
 		.may_unmap = 1,
 	};
 
+	/* 记录当前任务的回收状态，供 slab 回收等路径累计统计。 */
 	set_task_reclaim_state(current, &sc.reclaim_state);
+	/* 标记当前任务处于内存压力停顿区间，供 PSI 统计内存压力。 */
 	psi_memstall_enter(&pflags);
+	/* 声明进入文件系统相关回收上下文，避免回收递归问题。 */
 	__fs_reclaim_acquire(_THIS_IP_);
 
+	/* 记录一次后台 pageout/reclaim 运行。 */
 	count_vm_event(PAGEOUTRUN);
 
 	/*
-	 * Account for the reclaim boost. Note that the zone boost is left in
-	 * place so that parallel allocations that are near the watermark will
-	 * stall or direct reclaim until kswapd is finished.
+	 * 汇总各 zone 的 watermark_boost。该提升通常由内存规整失败触发，
+	 * 要求额外回收页面；提升值在本轮回收结束前保留，使并发分配在接近
+	 * 水位线时等待或直接回收，而不会过早消耗刚腾出的页面。
 	 */
 	nr_boost_reclaim = 0;
 	for_each_managed_zone_pgdat(zone, pgdat, i, highest_zoneidx) {
@@ -7026,10 +7029,14 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int highest_zoneidx)
 	boosted = nr_boost_reclaim;
 
 restart:
+	/* 标记该 node 正在进行回收，供其他内存管理路径感知。 */
 	set_reclaim_active(pgdat, highest_zoneidx);
+	/* 从默认优先级开始；数值越小，扫描范围越激进。 */
 	sc.priority = DEF_PRIORITY;
 	do {
+		/* 记录本轮开始时的累计回收量，用于计算本轮实际进展。 */
 		unsigned long nr_reclaimed = sc.nr_reclaimed;
+		/* 默认允许下一轮降低 priority，以增加扫描力度。 */
 		bool raise_priority = true;
 		bool balanced;
 		bool ret;
@@ -7038,14 +7045,10 @@ restart:
 		sc.reclaim_idx = highest_zoneidx;
 
 		/*
-		 * If the number of buffer_heads exceeds the maximum allowed
-		 * then consider reclaiming from all zones. This has a dual
-		 * purpose -- on 64-bit systems it is expected that
-		 * buffer_heads are stripped during active rotation. On 32-bit
-		 * systems, highmem pages can pin lowmem memory and shrinking
-		 * buffers can relieve lowmem pressure. Reclaim may still not
-		 * go ahead if all eligible zones for the original allocation
-		 * request are balanced to avoid excessive reclaim from kswapd.
+		 * buffer_head 数量超限时，扩大回收范围到 node 的最高受管理 zone：
+		 * 在 64 位系统中可借活跃页轮转释放 buffer_head；在 32 位系统中，
+		 * 回收 buffer 可缓解 highmem 页面挤占 lowmem 的压力。若原请求可用
+		 * zone 已平衡，仍可能不继续回收，以避免过度回收。
 		 */
 		if (buffer_heads_over_limit) {
 			for (i = MAX_NR_ZONES - 1; i >= 0; i--) {
@@ -7059,11 +7062,9 @@ restart:
 		}
 
 		/*
-		 * If the pgdat is imbalanced then ignore boosting and preserve
-		 * the watermarks for a later time and restart. Note that the
-		 * zone watermarks will be still reset at the end of balancing
-		 * on the grounds that the normal reclaim should be enough to
-		 * re-evaluate if boosting is required when kswapd next wakes.
+		 * 若 node 尚未平衡，优先进行普通回收，不把 watermark boost 计入
+		 * 本轮目标；随后从默认优先级重新开始。boost 会保留到本轮结束，
+		 * 下次唤醒时再评估是否仍需要它。
 		 */
 		balanced = pgdat_balanced(pgdat, sc.order, highest_zoneidx);
 		if (!balanced && nr_boost_reclaim) {
@@ -7072,41 +7073,35 @@ restart:
 		}
 
 		/*
-		 * If boosting is not active then only reclaim if there are no
-		 * eligible zones. Note that sc.reclaim_idx is not used as
-		 * buffer_heads_over_limit may have adjusted it.
+		 * 没有 boost 且 node 已平衡时结束回收。这里按原请求的
+		 * highest_zoneidx 判断，不使用可能因 buffer_head 超限而调整过的
+		 * sc.reclaim_idx。
 		 */
 		if (!nr_boost_reclaim && balanced)
 			goto out;
 
-		/* Limit the priority of boosting to avoid reclaim writeback */
+		/* boost 回收不继续过度降低 priority，避免进入回收写回。 */
 		if (nr_boost_reclaim && sc.priority == DEF_PRIORITY - 2)
 			raise_priority = false;
 
 		/*
-		 * Do not writeback or swap pages for boosted reclaim. The
-		 * intent is to relieve pressure not issue sub-optimal IO
-		 * from reclaim context. If no pages are reclaimed, the
-		 * reclaim will be aborted.
+		 * boost 回收的目的只是缓解短暂压力，不发起低效的回收上下文 I/O：
+		 * 禁止写回和 swap。若无法直接回收页面，后续会终止本轮 boost 回收。
 		 */
 		sc.may_writepage = !laptop_mode && !nr_boost_reclaim;
 		sc.may_swap = !nr_boost_reclaim;
 
 		/*
-		 * Do some background aging, to give pages a chance to be
-		 * referenced before reclaiming. All pages are rotated
-		 * regardless of classzone as this is about consistent aging.
+		 * 在回收前做后台老化，给近期使用的页面再次被访问的机会；为保持
+		 * 年龄判断一致性，老化不受本次 classzone 限制。
 		 */
 		kswapd_age_node(pgdat, &sc);
 
-		/*
-		 * If we're getting trouble reclaiming, start doing writepage
-		 * even in laptop mode.
-		 */
+		/* 回收困难时，即使处于 laptop mode 也允许写回脏页以获得进展。 */
 		if (sc.priority < DEF_PRIORITY - 2)
 			sc.may_writepage = 1;
 
-		/* Call soft limit reclaim before calling shrink_node. */
+		/* 先按 memcg v1 的 soft limit 回收，再执行 node 范围的 LRU 回收。 */
 		sc.nr_scanned = 0;
 		nr_soft_scanned = 0;
 		nr_soft_reclaimed = memcg1_soft_limit_reclaim(pgdat, sc.order,
@@ -7114,51 +7109,46 @@ restart:
 		sc.nr_reclaimed += nr_soft_reclaimed;
 
 		/*
-		 * There should be no need to raise the scanning priority if
-		 * enough pages are already being scanned that that high
-		 * watermark would be met at 100% efficiency.
+		 * 若当前扫描量即使按 100% 效率回收也足以达到 high 水位线，
+		 * 则无需继续降低 priority、扩大扫描范围。
 		 */
 		if (kswapd_shrink_node(pgdat, &sc))
 			raise_priority = false;
 
 		/*
-		 * If the low watermark is met there is no need for processes
-		 * to be throttled on pfmemalloc_wait as they should not be
-		 * able to safely make forward progress. Wake them
+		 * 达到 low 水位线后，被 pfmemalloc_wait 限流的任务可安全继续运行，
+		 * 因此唤醒它们。
 		 */
 		if (waitqueue_active(&pgdat->pfmemalloc_wait) &&
 				allow_direct_reclaim(pgdat))
 			wake_up_all(&pgdat->pfmemalloc_wait);
 
-		/* Check if kswapd should be suspending */
+		/* 暂时离开 fs reclaim 上下文后检查线程停止/冻结请求。 */
 		__fs_reclaim_release(_THIS_IP_);
 		ret = kthread_freezable_should_stop(&was_frozen);
 		__fs_reclaim_acquire(_THIS_IP_);
 		if (was_frozen || ret)
 			break;
 
-		/*
-		 * Raise priority if scanning rate is too low or there was no
-		 * progress in reclaiming pages
-		 */
+		/* 计算本轮新增回收页数，并同步扣减尚待完成的 boost 回收额度。 */
 		nr_reclaimed = sc.nr_reclaimed - nr_reclaimed;
 		nr_boost_reclaim -= min(nr_boost_reclaim, nr_reclaimed);
 
 		/*
-		 * If reclaim made no progress for a boost, stop reclaim as
-		 * IO cannot be queued and it could be an infinite loop in
-		 * extreme circumstances.
+		 * boost 模式禁止排队 I/O；若本轮没有回收任何页，继续扫描可能形成
+		 * 无限循环，因此立即结束。
 		 */
 		if (nr_boost_reclaim && !nr_reclaimed)
 			break;
 
+		/* 扫描不足或没有回收进展时，降低 priority 以增加下一轮扫描力度。 */
 		if (raise_priority || !nr_reclaimed)
 			sc.priority--;
 	} while (sc.priority >= 1);
 
 	/*
-	 * Restart only if it went through the priority loop all the way,
-	 * but cache_trim_mode didn't work.
+	 * 只有已耗尽全部优先级、仍未回收页面且 cache_trim_mode 无效时，
+	 * 才禁用该模式并重新尝试，避免其妨碍正常 LRU 回收。
 	 */
 	if (!sc.nr_reclaimed && sc.priority < 1 &&
 	    !sc.no_cache_trim_mode && sc.cache_trim_mode_failed) {
@@ -7166,13 +7156,15 @@ restart:
 		goto restart;
 	}
 
+	/* 整轮完全无回收进展，累计 kswapd 连续失败次数。 */
 	if (!sc.nr_reclaimed)
 		pgdat->kswapd_failures++;
 
 out:
+	/* 清除 node 的“正在回收”状态。 */
 	clear_reclaim_active(pgdat, highest_zoneidx);
 
-	/* If reclaim was boosted, account for the reclaim done in this pass */
+	/* 若本轮使用过 watermark boost，归还各 zone 已消费的 boost。 */
 	if (boosted) {
 		unsigned long flags;
 
@@ -7180,30 +7172,26 @@ out:
 			if (!zone_boosts[i])
 				continue;
 
-			/* Increments are under the zone lock */
+			/* watermark_boost 在 zone 锁保护下更新，避免与并发分配竞争。 */
 			zone = pgdat->node_zones + i;
 			spin_lock_irqsave(&zone->lock, flags);
 			zone->watermark_boost -= min(zone->watermark_boost, zone_boosts[i]);
 			spin_unlock_irqrestore(&zone->lock, flags);
 		}
 
-		/*
-		 * As there is now likely space, wakeup kcompact to defragment
-		 * pageblocks.
-		 */
+		/* 回收后通常已有迁移空间，唤醒 kcompactd 整理 pageblock 碎片。 */
 		wakeup_kcompactd(pgdat, pageblock_order, highest_zoneidx);
 	}
 
+	/* 记录 refault 基线，用于后续判断回收是否误伤了热点页。 */
 	snapshot_refaults(NULL, pgdat);
 	__fs_reclaim_release(_THIS_IP_);
 	psi_memstall_leave(&pflags);
 	set_task_reclaim_state(current, NULL);
 
 	/*
-	 * Return the order kswapd stopped reclaiming at as
-	 * prepare_kswapd_sleep() takes it into account. If another caller
-	 * entered the allocator slow path while kswapd was awake, order will
-	 * remain at the higher level.
+	 * 返回实际停止回收时的 order，kswapd_try_to_sleep() 会据此判断水位线。
+	 * 若 kswapd 工作期间有更高阶的新请求到达，该 order 会保持为更高值。
 	 */
 	return sc.order;
 }
@@ -7223,45 +7211,45 @@ static enum zone_type kswapd_highest_zoneidx(pg_data_t *pgdat,
 	return curr_idx == MAX_NR_ZONES ? prev_highest_zoneidx : curr_idx;
 }
 
+// lzx-note
 static void kswapd_try_to_sleep(pg_data_t *pgdat, int alloc_order, int reclaim_order,
 				unsigned int highest_zoneidx)
 {
 	long remaining = 0;
 	DEFINE_WAIT(wait);
 
+	/* 系统休眠或 kswapd 即将退出时，不再进入等待流程。 */
 	if (freezing(current) || kthread_should_stop())
 		return;
 
+	/* 将当前 kswapd 加入等待队列，并设置为可中断睡眠状态。 */
 	prepare_to_wait(&pgdat->kswapd_wait, &wait, TASK_INTERRUPTIBLE);
 
 	/*
-	 * Try to sleep for a short interval. Note that kcompactd will only be
-	 * woken if it is possible to sleep for a short interval. This is
-	 * deliberate on the assumption that if reclaim cannot keep an
-	 * eligible zone balanced that it's also unlikely that compaction will
-	 * succeed.
+	 * 先尝试短暂休眠。只有确认回收已使目标 zone 达到平衡状态时，
+	 * 才会唤醒 kcompactd；因为若页面回收尚不能维持水位线，内存规整
+	 * 通常也难以成功。
 	 */
 	if (prepare_kswapd_sleep(pgdat, reclaim_order, highest_zoneidx)) {
 		/*
-		 * Compaction records what page blocks it recently failed to
-		 * isolate pages from and skips them in the future scanning.
-		 * When kswapd is going to sleep, it is reasonable to assume
-		 * that pages and compaction may succeed so reset the cache.
+		 * 内存规整会记录近期无法隔离页面的 pageblock，并在后续扫描时
+		 * 跳过它们。kswapd 即将休眠说明内存状态可能已改善，因此清空
+		 * 这项失败记录，使后续规整能够重新尝试这些 pageblock。
 		 */
 		reset_isolation_suitable(pgdat);
 
 		/*
-		 * We have freed the memory, now we should compact it to make
-		 * allocation of the requested order possible.
+		 * 页面回收已提供足够的空闲页；接着唤醒 kcompactd，尝试将零散
+		 * 空闲页整理为满足原始 alloc_order 请求的连续页块。
 		 */
 		wakeup_kcompactd(pgdat, alloc_order, highest_zoneidx);
 
+		/* 短暂休眠 1/10 秒；若被提前唤醒，remaining 为剩余的 tick 数。 */
 		remaining = schedule_timeout(HZ/10);
 
 		/*
-		 * If woken prematurely then reset kswapd_highest_zoneidx and
-		 * order. The values will either be from a wakeup request or
-		 * the previous request that slept prematurely.
+		 * 若在超时前被新的分配请求唤醒，重新整理待处理参数：参数可能
+		 * 来自新请求，也可能来自上一次被提前唤醒而尚未处理完的请求。
 		 */
 		if (remaining) {
 			WRITE_ONCE(pgdat->kswapd_highest_zoneidx,
@@ -7277,48 +7265,46 @@ static void kswapd_try_to_sleep(pg_data_t *pgdat, int alloc_order, int reclaim_o
 	}
 
 	/*
-	 * After a short sleep, check if it was a premature sleep. If not, then
-	 * go fully to sleep until explicitly woken up.
+	 * 短暂休眠结束后再次检查。若不是被提前唤醒且水位线仍已满足，
+	 * 则进入完全休眠，直到新的内存分配请求显式唤醒 kswapd。
 	 */
 	if (!remaining &&
 	    prepare_kswapd_sleep(pgdat, reclaim_order, highest_zoneidx)) {
 		trace_mm_vmscan_kswapd_sleep(pgdat->node_id);
 
 		/*
-		 * vmstat counters are not perfectly accurate and the estimated
-		 * value for counters such as NR_FREE_PAGES can deviate from the
-		 * true value by nr_online_cpus * threshold. To avoid the zone
-		 * watermarks being breached while under pressure, we reduce the
-		 * per-cpu vmstat threshold while kswapd is awake and restore
-		 * them before going back to sleep.
+		 * vmstat 计数是按 CPU 汇总的近似值；NR_FREE_PAGES 等统计与真实值
+		 * 最多可能相差“在线 CPU 数 × 阈值”。为避免内存压力下因统计误差
+		 * 而错过水位线，将要休眠前恢复普通阈值；kswapd 被唤醒后再降低
+		 * 阈值，以提高压力状态下统计的及时性。
 		 */
 		set_pgdat_percpu_threshold(pgdat, calculate_normal_threshold);
 
+		/* 真正休眠，等待 wake_up_interruptible() 的显式唤醒。 */
 		if (!kthread_should_stop())
 			schedule();
 
+		/* 被唤醒后恢复压力状态下更精确的 vmstat 统计阈值。 */
 		set_pgdat_percpu_threshold(pgdat, calculate_pressure_threshold);
 	} else {
+		/* 记录水位线很快再次不足，或高水位线很快再次被触及的统计事件。 */
 		if (remaining)
 			count_vm_event(KSWAPD_LOW_WMARK_HIT_QUICKLY);
 		else
 			count_vm_event(KSWAPD_HIGH_WMARK_HIT_QUICKLY);
 	}
+	/* 从等待队列中移除当前 kswapd，结束本轮休眠处理。 */
 	finish_wait(&pgdat->kswapd_wait, &wait);
 }
 
 /*
- * The background pageout daemon, started as a kernel thread
- * from the init process.
+	lzx-note
+ * 后台页面回收守护线程。它由 init 创建，用于在系统尚未发生同步回收前
+ * 预先释放部分页面，维持一定的空闲内存，避免只有异步上下文在运行时
+ * 因无法执行页面回收而耗尽可用内存。
  *
- * This basically trickles out pages so that we have _some_
- * free memory available even if there is no other activity
- * that frees anything up. This is needed for things like routing
- * etc, where we otherwise might have all activity going on in
- * asynchronous contexts that cannot page things out.
- *
- * If there are applications that are active memory-allocators
- * (most normal use), this basically shouldn't matter.
+ * 正常情况下，活跃的内存分配请求会持续唤醒该线程，因此这种兜底作用
+ * 通常不明显。
  */
 static int kswapd(void *p)
 {
@@ -7328,78 +7314,99 @@ static int kswapd(void *p)
 	struct task_struct *tsk = current;
 
 	/*
-	 * Tell the memory management that we're a "memory allocator",
-	 * and that if we need more memory we should get access to it
-	 * regardless (see "__alloc_pages()"). "kswapd" should
-	 * never get caught in the normal page freeing logic.
-	 *
-	 * (Kswapd normally doesn't need memory anyway, but sometimes
-	 * you need a small amount of memory in order to be able to
-	 * page out something else, and this flag essentially protects
-	 * us from recursively trying to free more memory as we're
-	 * trying to free the first piece of memory in the first place).
+	 * 标记当前线程为内存回收者和 kswapd。若 kswapd 自身在回收过程中
+	 * 需要少量内存，可使用相应保留内存，避免它为了获得回收所需资源而
+	 * 再次递归进入普通页面回收路径。
 	 */
 	tsk->flags |= PF_MEMALLOC | PF_KSWAPD;
+	/* 允许该内核线程在系统休眠过程中被冻结。 */
 	set_freezable();
 
+	/* 初始化本 node 的待处理回收请求和写回限流计数。 */
 	WRITE_ONCE(pgdat->kswapd_order, 0);
 	WRITE_ONCE(pgdat->kswapd_highest_zoneidx, MAX_NR_ZONES);
 	atomic_set(&pgdat->nr_writeback_throttled, 0);
+
+	/* kswapd 持续运行：休眠等待请求、回收、再回到等待。 */
 	for ( ; ; ) {
 		bool was_frozen;
 
+		/* 读取此前记录的回收需求。 */
 		alloc_order = reclaim_order = READ_ONCE(pgdat->kswapd_order);
 		highest_zoneidx = kswapd_highest_zoneidx(pgdat,
 							highest_zoneidx);
 
 kswapd_try_sleep:
+		/* 无压力时在这里睡眠；收到唤醒请求后从此处继续。 */
 		kswapd_try_to_sleep(pgdat, alloc_order, reclaim_order,
 					highest_zoneidx);
 
-		/* Read the new order and highest_zoneidx */
+		/*
+		 * 从 kswapd_try_to_sleep() 返回后，wakeup_kswapd() 可能已经写入
+		 * 了新请求。读取它们，而不是继续使用休眠前的旧请求。
+		 */
 		alloc_order = READ_ONCE(pgdat->kswapd_order);
+		/*
+		 * 取得本轮需要覆盖的最高 zone；该辅助函数会处理
+		 * MAX_NR_ZONES 这一“当前没有新请求”的哨兵值。
+		 */
 		highest_zoneidx = kswapd_highest_zoneidx(pgdat,
 							highest_zoneidx);
+		/* 清零已取走的阶数请求，后续唤醒可从新的请求重新累积。 */
 		WRITE_ONCE(pgdat->kswapd_order, 0);
+		/* 清零已取走的 zone 请求；MAX_NR_ZONES 表示暂未指定目标 zone。 */
 		WRITE_ONCE(pgdat->kswapd_highest_zoneidx, MAX_NR_ZONES);
 
+		/*
+		 * 同时检查线程停止请求与系统冻结状态。返回 true 表示线程应退出；
+		 * was_frozen 则记录本次是否刚从系统冻结状态恢复。
+		 */
 		if (kthread_freezable_should_stop(&was_frozen))
 			break;
 
 		/*
-		 * We can speed up thawing tasks if we don't call balance_pgdat
-		 * after returning from the refrigerator
+		 * 从冻结状态恢复时不立即调用 balance_pgdat()，以便更快恢复其他
+		 * 被冻结任务的运行。
 		 */
 		if (was_frozen)
 			continue;
 
 		/*
-		 * Reclaim begins at the requested order but if a high-order
-		 * reclaim fails then kswapd falls back to reclaiming for
-		 * order-0. If that happens, kswapd will consider sleeping
-		 * for the order it finished reclaiming at (reclaim_order)
-		 * but kcompactd is woken to compact for the original
-		 * request (alloc_order).
+		 * 先按请求的高阶 order 回收；若高阶回收失败，会退化为 order-0
+		 * 回收。此时 kswapd 按实际完成回收的 reclaim_order 判断是否休眠，
+		 * 但 kcompactd 仍针对原始 alloc_order 进行内存规整。
 		 */
+		/* 记录 kswapd 开始工作的 tracepoint，供 ftrace/perf 等工具观测。 */
 		trace_mm_vmscan_kswapd_wake(pgdat->node_id, highest_zoneidx,
 						alloc_order);
+		/*
+		 * 对 pgdat 所代表的 NUMA node 执行页面回收：扫描满足条件的 zone，
+		 * 直到达到目标水位线或无法继续有效回收。返回实际完成时的 order。
+		 */
 		reclaim_order = balance_pgdat(pgdat, alloc_order,
 						highest_zoneidx);
+		/*
+		 * 若返回值小于原始请求阶数，说明高阶回收已退化为较低阶回收；跳回
+		 * 标签后将先执行休眠检查，并可为原始高阶请求唤醒 kcompactd 规整。
+		 */
 		if (reclaim_order < alloc_order)
 			goto kswapd_try_sleep;
 	}
 
+	/* 线程退出前清除其内存回收者与 kswapd 身份标记。 */
 	tsk->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
 
 	return 0;
 }
 
 /*
- * A zone is low on free memory or too fragmented for high-order memory.  If
- * kswapd should reclaim (direct reclaim is deferred), wake it up for the zone's
- * pgdat.  It will wake up kcompactd after reclaiming memory.  If kswapd reclaim
- * has failed or is not needed, still wake up kcompactd if only compaction is
- * needed.
+	lzx-note
+ * 当某个 zone 的空闲页不足，或因内存碎片无法满足高阶内存分配时，
+ * 若当前请求适合由后台回收处理（直接回收被延后），则唤醒该 zone 所属
+ * pgdat 的 kswapd。kswapd 回收后会按需唤醒 kcompactd。
+ *
+ * 如果 kswapd 回收已多次失败，或当前不需要回收但仍需要处理高阶分配的
+ * 碎片问题，则只唤醒 kcompactd 进行内存规整。
  */
 void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 		   enum zone_type highest_zoneidx)
@@ -7407,40 +7414,52 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 	pg_data_t *pgdat;
 	enum zone_type curr_idx;
 
+	/* 非受内核管理的 zone 无须进行页面回收。 */
 	if (!managed_zone(zone))
 		return;
 
+	/* 不在当前任务 cpuset 允许范围内的 zone 不应唤醒其 kswapd。 */
 	if (!cpuset_zone_allowed(zone, gfp_flags))
 		return;
 
+	/* 获取该 zone 所属 NUMA 节点的内存管理描述符。 */
 	pgdat = zone->zone_pgdat;
+	/* 读取当前 kswapd 已记录的最高目标 zone。 */
 	curr_idx = READ_ONCE(pgdat->kswapd_highest_zoneidx);
 
+	/*
+	 * 汇总等待处理的请求：保留更高的 zone 和更高阶的连续页需求，
+	 * 使本次被唤醒的 kswapd 能覆盖多个并发分配请求。
+	 */
 	if (curr_idx == MAX_NR_ZONES || curr_idx < highest_zoneidx)
 		WRITE_ONCE(pgdat->kswapd_highest_zoneidx, highest_zoneidx);
 
 	if (READ_ONCE(pgdat->kswapd_order) < order)
 		WRITE_ONCE(pgdat->kswapd_order, order);
 
+	/* kswapd 未处于等待状态时，无需执行唤醒操作。 */
 	if (!waitqueue_active(&pgdat->kswapd_wait))
 		return;
 
-	/* Hopeless node, leave it to direct reclaim if possible */
+	/*
+	 * 回收已多次失败时，尽量交由允许直接回收的分配者处理；
+	 * 或者 node 已达到目标水位线且不存在额外水位线提升需求时，
+	 * 无须唤醒 kswapd。
+	 */
 	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES ||
 	    (pgdat_balanced(pgdat, order, highest_zoneidx) &&
 	     !pgdat_watermark_boosted(pgdat, highest_zoneidx))) {
 		/*
-		 * There may be plenty of free memory available, but it's too
-		 * fragmented for high-order allocations.  Wake up kcompactd
-		 * and rely on compaction_suitable() to determine if it's
-		 * needed.  If it fails, it will defer subsequent attempts to
-		 * ratelimit its work.
+		 * 空闲页总量可能足够，但碎片化使高阶分配失败。此时唤醒
+		 * kcompactd，由 compaction_suitable() 判断是否适合规整；
+		 * 若规整失败，后续尝试会被延后，以限制规整频率。
 		 */
 		if (!(gfp_flags & __GFP_DIRECT_RECLAIM))
 			wakeup_kcompactd(pgdat, order, highest_zoneidx);
 		return;
 	}
 
+	/* 记录追踪事件，并唤醒休眠中的 kswapd 开始后台页面回收。 */
 	trace_mm_vmscan_wakeup_kswapd(pgdat->node_id, highest_zoneidx, order,
 				      gfp_flags);
 	wake_up_interruptible(&pgdat->kswapd_wait);

@@ -5233,14 +5233,39 @@ out:
 }
 EXPORT_SYMBOL(__alloc_frozen_pages_noprof);
 
+/*
+	lzx-note
+ * 页分配的核心封装接口。
+ *
+ * 按 gfp 指定的分配策略，在 preferred_nid 优先的 NUMA 节点上，
+ * 并限定在 nodemask 指定的节点集合内，申请大小为 2^order 个基础页的
+ * 一块连续物理内存。
+ *
+ * 成功返回该连续页块的首页；失败返回 NULL。
+ */
 struct page *__alloc_pages_noprof(gfp_t gfp, unsigned int order,
-		int preferred_nid, nodemask_t *nodemask)
+		int preferred_nid,       // 首选 NUMA 节点编号
+		nodemask_t *nodemask)    // 可使用节点的掩码；NULL 表示不额外限制
 {
 	struct page *page;
 
+	/*
+	 * 执行实际的底层分配。
+	 *
+	 * “frozen” 表示成功得到的页暂未被标记为可正常引用，
+	 * 页面引用计数仍处于分配器内部的冻结状态，防止在初始化完成前
+	 * 被其他路径误用。
+	 */
 	page = __alloc_frozen_pages_noprof(gfp, order, preferred_nid, nodemask);
+
+	/*
+	 * 分配成功后解除冻结，并将首页设置为“已被引用”的状态。
+	 * 即建立正常的 page refcount，使调用者正式拥有这组页面。
+	 */
 	if (page)
 		set_page_refcounted(page);
+
+	/* 返回连续页块首页；分配失败时返回 NULL。 */
 	return page;
 }
 EXPORT_SYMBOL(__alloc_pages_noprof);
