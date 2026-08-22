@@ -6410,7 +6410,15 @@ retry:
 		if (sc->priority < DEF_PRIORITY - 2)
 			sc->may_writepage = 1;
 	} while (--sc->priority >= 0);
-
+// 	// zr-note
+// 	    vmpressure_prio：非 proactive 模式下，向 vmpressure 模块报告当前回收优先级（用于内存压力通知）。
+//     shrink_zones()：遍历 zonelist 中的各个内存域，调用其回收函数（如 shrink_node()/shrink_zone()）实际扫描并回收页面。
+//     每次调用会更新 sc->nr_reclaimed 和 sc->nr_scanned。
+//     终止条件：
+//         已回收数量达标 → 退出循环。
+//         sc->compaction_ready 被置位（表示回收已为内存规整（compaction）准备好，足够分配大块连续内存）→ 提前退出。
+//     动态调整：当优先级降到一定程度（DEF_PRIORITY 通常为 12，< 10 时），允许回写 dirty 页面（may_writepage=1），即使是在笔记本节能模式下也如此，以加大回收力度。
+// 每次循环 sc->priority 递减，从初始值（通常为 12）一直降到 0。数值越小，回收越激进。
 	last_pgdat = NULL;
 	for_each_zone_zonelist_nodemask(zone, z, zonelist, sc->reclaim_idx,
 					sc->nodemask) {
@@ -6428,7 +6436,10 @@ retry:
 			clear_bit(LRUVEC_CGROUP_CONGESTED, &lruvec->flags);
 		}
 	}
+//zr-note
+// 对每个不同的内存节点（pgdat），调用 snapshot_refaults() 记录当前节点上“refault”（页面重新调入）的计数，用于后续的 page cache 回收策略（如根据工作集大小动态调整 inactive/active 比例）。
 
+// 如果是 cgroup 回收，清除该 cgroup 在该节点上的 LRUVEC_CGROUP_CONGESTED 标志（表示该 cgroup 的 LRU 不再拥塞，避免误判）。
 	delayacct_freepages_end();
 
 	if (sc->nr_reclaimed)
@@ -6621,8 +6632,19 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 		.may_unmap = 1,
 		.may_swap = 1,
 	};
+//zr-note
+// zonelist：可用内存域列表（按 NUMA 节点和访问距离排序）。
 
-	/*
+// order：要分配的页面块大小（阶数，0 表示 1 页，3 表示 8 页连续内存）。
+
+// gfp_mask：分配标志（如 GFP_KERNEL，包含是否允许 I/O、是否允许换出等）。
+
+// nodemask：允许分配的内存节点掩码（可为 NULL）。返回值是实际成功回收的页面数量（unsigned long）
+// current_gfp_context()：这里会考虑当前进程所属的 cgroup（特别是 memcg） 对 GFP 标志的额外限制，确保回收不会越界。
+
+// may_writepage：如果系统开启了 laptop_mode（笔记本模式），为了提高磁盘寿命，初始阶段会避免回写 dirty 页；但后续在 do_try_to_free_pages 中，如果回收困难，依然会强制打开。
+
+/*
 	 * scan_control uses s8 fields for order, priority, and reclaim_idx.
 	 * Confirm they are large enough for max values.
 	 */
@@ -6645,7 +6667,12 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 
 	trace_mm_vmscan_direct_reclaim_end(nr_reclaimed);
 	set_task_reclaim_state(current, NULL);
+//zr-note 
+//set_task_reclaim_state：将当前进程的 reclaim_state 指针指向 sc，用于 PSI（Pressure Stall Information） 统计，记录进程在回收过程中被阻塞的时间，供系统负载监控使用。
 
+// Tracepoints：trace_mm_vmscan_direct_reclaim_begin/end 是 ftrace/perf 的插桩点，方便开发者动态追踪回收延迟和频率。
+
+// 核心执行：do_try_to_free_pages() 正是你上一段分析的那个函数，它在这里完成实际的“脏活累活”（遍历 zone、收缩 LRU、回收页面）。
 	return nr_reclaimed;
 }
 
